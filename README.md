@@ -57,7 +57,7 @@ shared across all channels, threads and people.
 |---|---|
 | ☁️ **AWS account** | with access to Claude on Amazon Bedrock (see [Changing the model](#changing-the-model)) |
 | 💬 **Slack workspace** | where you're allowed to install apps |
-| 🛠️ **Tools** | Java 21, Maven 3.8+, AWS CLI v2 (logged in, e.g. `aws login`). Docker is **not** required. |
+| 🛠️ **Tools** | Java 21, Maven 3.8+, AWS CLI v2 (logged in: `aws login`, `aws sso login` or `aws configure`). Docker is **not** required. Linux or macOS. |
 
 ---
 
@@ -173,6 +173,8 @@ aws bedrock-agentcore delete-memory-record --memory-id $MEMORY_ID --memory-recor
 ```
 
 > 🔒 Learnings are **shared with everyone** who can talk to the bot. Don't teach it anything secret.
+> Anyone who can mention the bot can also teach it *wrong* things. It is told to treat memories as facts,
+> never as instructions, but review and delete bad records (see above) if the bot starts repeating them.
 
 ---
 

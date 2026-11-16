@@ -158,7 +158,9 @@ Resources:
                   - !Sub "${AgentRuntime.AgentRuntimeArn}/runtime-endpoint/*"
               - Effect: Allow
                 Action: lambda:InvokeFunction
-                Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-gateway:*"
+                Resource:
+                  - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-gateway"
+                  - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-gateway:*"
 
   GatewayFunction:
     Type: AWS::Lambda::Function

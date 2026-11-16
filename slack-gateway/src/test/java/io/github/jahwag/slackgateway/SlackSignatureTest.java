@@ -50,4 +50,12 @@ class SlackSignatureTest {
 		assertEquals("plain", Handler.unwrap("plain"));
 	}
 
+	@Test
+	void dropsOnlyTimeoutRetries() {
+		assertFalse(Handler.isDuplicateRetry(java.util.Map.of()));
+		assertTrue(Handler.isDuplicateRetry(java.util.Map.of("x-slack-retry-num", "1", "x-slack-retry-reason", "http_timeout")));
+		assertFalse(Handler.isDuplicateRetry(java.util.Map.of("x-slack-retry-num", "1", "x-slack-retry-reason", "http_error")));
+		assertFalse(Handler.isDuplicateRetry(java.util.Map.of("x-slack-retry-num", "2", "x-slack-retry-reason", "connection_failed")));
+	}
+
 }

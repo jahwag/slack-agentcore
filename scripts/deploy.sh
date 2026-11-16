@@ -11,6 +11,7 @@ BEDROCK_MODEL_ID="${BEDROCK_MODEL_ID:-eu.anthropic.claude-haiku-4-5-20251001-v1:
 ANTHROPIC_MODEL_ID="${ANTHROPIC_MODEL_ID:-claude-opus-5-5}"
 export AWS_REGION="$REGION"
 
+sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -c1-16; }
 out() { aws cloudformation describe-stacks --stack-name "$1" --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue" --output text; }
 
 echo "==> base stack"
@@ -25,14 +26,14 @@ echo "==> build"
 mvn -q -DskipTests=false package
 
 echo "==> push agent image (linux/arm64)"
-TAG="$(date +%Y%m%d%H%M%S)-$(sha256sum agent/target/agent-*.jar | cut -c1-8)"
+TAG="$(date +%Y%m%d%H%M%S)-$(sha agent/target/agent-*.jar | cut -c1-8)"
 IMAGE="$REPO_URI:$TAG"
 mvn -q -pl agent jib:build -Dimage="$IMAGE" \
   -Djib.to.auth.username=AWS -Djib.to.auth.password="$(aws ecr get-login-password)"
 
 echo "==> upload gateway jar"
 JAR=slack-gateway/target/slack-gateway.jar
-KEY="gateway/$(sha256sum "$JAR" | cut -c1-16).jar"
+KEY="gateway/$(sha "$JAR").jar"
 aws s3 cp --quiet "$JAR" "s3://$BUCKET/$KEY"
 
 echo "==> app stack"

@@ -111,8 +111,7 @@ public class Handler implements RequestHandler<Map<String, Object>, Map<String, 
 		if ("url_verification".equals(type)) {
 			return http(200, payload.path("challenge").asText());
 		}
-		// Slack retries if we were slow; the first delivery is already being processed.
-		if (headers.containsKey("x-slack-retry-num")) {
+		if (isDuplicateRetry(headers)) {
 			return http(200, "retry ignored");
 		}
 		if ("event_callback".equals(type)) {
@@ -131,6 +130,16 @@ public class Handler implements RequestHandler<Map<String, Object>, Map<String, 
 			}
 		}
 		return http(200, "ok");
+	}
+
+	/**
+	 * Slack retries when we were slow (http_timeout) or failed (http_error, connection_failed, ...). Only a
+	 * timeout means the first delivery may already have queued the work, so only those retries are dropped;
+	 * after a real failure the retry is processed so the mention is not lost.
+	 */
+	static boolean isDuplicateRetry(Map<String, String> lowerCaseHeaders) {
+		return lowerCaseHeaders.containsKey("x-slack-retry-num")
+				&& "http_timeout".equalsIgnoreCase(lowerCaseHeaders.getOrDefault("x-slack-retry-reason", ""));
 	}
 
 	// ---------------------------------------------------------------- worker
@@ -241,8 +250,8 @@ public class Handler implements RequestHandler<Map<String, Object>, Map<String, 
 			sessionId("T0", "C0", "0.0");
 			// Warm up SDK clients (marshalling, signing, TLS) with calls that return no secret material.
 			this.secrets.describeSecret(r -> r.secretId(this.secretArn));
+			// Unqualified: the "live" alias does not exist yet while the first version is being published.
 			this.lambda.invoke(r -> r.functionName(this.selfFunction)
-				.qualifier(this.selfQualifier)
 				.invocationType(InvocationType.DRY_RUN)
 				.payload(SdkBytes.fromUtf8String("{}")));
 		}
