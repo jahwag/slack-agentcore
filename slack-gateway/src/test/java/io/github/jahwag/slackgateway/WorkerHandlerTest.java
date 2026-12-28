@@ -22,11 +22,14 @@ import java.util.function.Supplier;
 
 import com.amazonaws.services.lambda.runtime.Context;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.exception.SdkClientException;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.bedrockagentcore.BedrockAgentCoreClient;
@@ -109,27 +112,32 @@ class WorkerHandlerTest {
 		assertTrue(this.prompts.isEmpty());
 	}
 
-	/** With the real client settings: a second call would make the agent answer twice. */
+	/** A second call would make the agent answer twice. */
 	@Test
-	void callsTheAgentOnlyOnceWhenItDoesNotAnswer() throws Exception {
-		var requests = new AtomicInteger();
-		HttpServer silent = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
-		silent.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
-		silent.createContext("/", exchange -> requests.incrementAndGet());
-		silent.start();
-		try {
-			var agent = WorkerHandler.agentCore(BedrockAgentCoreClient.builder()
-				.region(Region.EU_WEST_1)
-				.credentialsProvider(AnonymousCredentialsProvider.create())
-				.endpointOverride(URI.create("http://127.0.0.1:" + silent.getAddress().getPort())), "runtime",
-					Duration.ofMillis(300));
+	void doesNotCallTheAgentAgainAfterATimeout() throws Exception {
+		var calls = new AtomicInteger();
+		withAgentCore(exchange -> calls.incrementAndGet(),
+				agent -> assertThrows(SdkClientException.class, () -> agent.invoke("session", "{}")));
+		assertEquals(1, calls.get());
+	}
 
-			assertThrows(SdkClientException.class, () -> agent.invoke("session", "{}"));
-			assertEquals(1, requests.get());
-		}
-		finally {
-			silent.stop(0);
-		}
+	@Test
+	void doesNotCallTheAgentAgainAfterAServerError() throws Exception {
+		var calls = new AtomicInteger();
+		withAgentCore(exchange -> {
+			calls.incrementAndGet();
+			respond(exchange, 500, "InternalServerException", "{}");
+		}, agent -> assertThrows(AwsServiceException.class, () -> agent.invoke("session", "{}")));
+		assertEquals(1, calls.get());
+	}
+
+	@Test
+	void callsTheAgentAgainWhenAgentCoreWasTooBusyToStart() throws Exception {
+		var errors = new ArrayDeque<>(List.of("ThrottlingException", "RetryableConflictException"));
+		withAgentCore(exchange -> {
+			String error = errors.poll();
+			respond(exchange, error == null ? 200 : error.startsWith("Throttling") ? 429 : 409, error, "hello");
+		}, agent -> assertEquals("hello", agent.invoke("session", "{}")));
 	}
 
 	@Test
@@ -188,6 +196,39 @@ class WorkerHandlerTest {
 		assertEquals("hi \"there\"", WorkerHandler.unwrap("\"hi \\\"there\\\"\""));
 		assertEquals("plain", WorkerHandler.unwrap("plain"));
 		assertEquals("\"", WorkerHandler.unwrap("\""));
+	}
+
+	private interface AgentCheck {
+
+		void run(WorkerHandler.Agent agent) throws Exception;
+
+	}
+
+	/** Runs the check with the real client settings against a local stand-in for AgentCore. */
+	private static void withAgentCore(HttpHandler behaviour, AgentCheck check) throws Exception {
+		HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+		server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+		server.createContext("/", behaviour);
+		server.start();
+		try {
+			check.run(WorkerHandler.agentCore(BedrockAgentCoreClient.builder()
+				.region(Region.EU_WEST_1)
+				.credentialsProvider(AnonymousCredentialsProvider.create())
+				.endpointOverride(URI.create("http://127.0.0.1:" + server.getAddress().getPort())), "runtime",
+					Duration.ofMillis(500)));
+		}
+		finally {
+			server.stop(0);
+		}
+	}
+
+	private static void respond(HttpExchange exchange, int status, String error, String body) throws IOException {
+		if (error != null) {
+			exchange.getResponseHeaders().add("X-Amzn-ErrorType", error);
+		}
+		exchange.sendResponseHeaders(status, body.length());
+		exchange.getResponseBody().write(body.getBytes(StandardCharsets.UTF_8));
+		exchange.close();
 	}
 
 	private void handle(Supplier<String> agent, int remainingMs) throws Exception {

@@ -393,7 +393,7 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
 
-  # The worker crashed three times on the same mention, so the user got no reply at all.
+  # The worker crashed, or Slack was unavailable, three times for the same mention. The user got no reply at all.
   LostMentionsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:

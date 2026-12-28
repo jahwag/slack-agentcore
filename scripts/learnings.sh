@@ -1,18 +1,24 @@
 #!/usr/bin/env bash
 # Save what the bot has learned to a file, or put it back into a new installation.
 # Usage: scripts/learnings.sh export learnings.json [memory-id]
-#        scripts/learnings.sh import learnings.json      (once: a second import adds everything again)
+#        scripts/learnings.sh import learnings.json
+# Import only once, also if it stops halfway: what is restored already would be added again.
 # The memory id defaults to the memory of the installed stack.
 set -euo pipefail
 export AWS_REGION="${REGION:-eu-west-1}"
 ACTION="${1:-}"; FILE="${2:-}"
-if [[ ! "$ACTION" =~ ^(export|import)$ || -z "$FILE" ]]; then sed -n '2,5s/^# //p' "$0" >&2; exit 2; fi
+if [[ ! "$ACTION" =~ ^(export|import)$ || -z "$FILE" ]]; then sed -n '2,6s/^# //p' "$0" >&2; exit 2; fi
 MEMORY_ID="${3:-$(aws cloudformation describe-stacks --stack-name "${PREFIX:-slack-agentcore}-app" \
   --query "Stacks[0].Outputs[?OutputKey=='MemoryId'].OutputValue" --output text)}"
 
 if [ "$ACTION" = export ]; then
-  aws bedrock-agentcore list-memory-records --memory-id "$MEMORY_ID" --namespace /learnings/ --output json > "$FILE"
-  python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["memoryRecordSummaries"]), "learnings saved to", sys.argv[1])' "$FILE"
+  if [ -e "$FILE" ]; then echo "$FILE exists already, not overwriting it." >&2; exit 1; fi
+  # --namespace-path includes everything below /learnings/. --namespace may match that exact name only.
+  DATA=$(aws bedrock-agentcore list-memory-records --memory-id "$MEMORY_ID" --namespace-path /learnings/ --output json)
+  COUNT=$(python3 -c 'import json,sys; print(len(json.load(sys.stdin)["memoryRecordSummaries"]))' <<< "$DATA")
+  if [ "$COUNT" = 0 ]; then echo "No learnings found in $MEMORY_ID, nothing saved." >&2; exit 1; fi
+  printf '%s\n' "$DATA" > "$FILE"
+  echo "$COUNT learnings saved to $FILE"
   exit
 fi
 

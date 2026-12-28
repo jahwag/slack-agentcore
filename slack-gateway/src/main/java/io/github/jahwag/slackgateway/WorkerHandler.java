@@ -15,15 +15,19 @@ import org.crac.Core;
 import org.crac.Resource;
 import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
+import software.amazon.awssdk.retries.DefaultRetryStrategy;
 import software.amazon.awssdk.services.bedrockagentcore.BedrockAgentCoreClient;
 import software.amazon.awssdk.services.bedrockagentcore.BedrockAgentCoreClientBuilder;
+import software.amazon.awssdk.services.bedrockagentcore.model.RetryableConflictException;
+import software.amazon.awssdk.services.bedrockagentcore.model.ThrottlingException;
 import software.amazon.awssdk.services.secretsmanager.SecretsManagerClient;
 
 /**
  * Takes mentions from the queue, asks the agent, and posts the answer in the Slack thread.
  * <p>
- * If the agent or Slack fails, the user is told and the mention is done: retrying could post twice. If this
- * function itself crashes, the queue delivers the mention again and finally moves it to the dead-letter queue.
+ * Once the agent has been called, a failure is reported to the user and the mention is done: retrying could post
+ * twice. If this function crashes, or Slack is unavailable before that, the queue delivers the mention again and
+ * finally moves it to the dead-letter queue.
  */
 public class WorkerHandler implements RequestHandler<Map<String, Object>, Void>, Resource {
 
@@ -60,14 +64,22 @@ public class WorkerHandler implements RequestHandler<Map<String, Object>, Void>,
 		Core.getGlobalContext().register(this);
 	}
 
-	/** One attempt only: the agent may still be working on a call that timed out, and would answer twice. */
+	/**
+	 * Tries again only when AgentCore did not start on the call. After a timeout the agent may still be working on
+	 * it, and would answer twice.
+	 */
 	static Agent agentCore(BedrockAgentCoreClientBuilder builder, String runtimeArn, Duration readTimeout) {
 		BedrockAgentCoreClient client = builder
 			.httpClient(UrlConnectionHttpClient.builder()
 				.connectionTimeout(Duration.ofSeconds(5))
 				.socketTimeout(readTimeout)
 				.build())
-			.overrideConfiguration(o -> o.retryStrategy(retry -> retry.maxAttempts(1)))
+			.overrideConfiguration(o -> o.retryStrategy(DefaultRetryStrategy.standardStrategyBuilder()
+				.useClientDefaults(false)
+				.retryOnException(ThrottlingException.class)
+				.retryOnException(RetryableConflictException.class)
+				.treatAsThrottling(ThrottlingException.class::isInstance)
+				.build()))
 			.build();
 		return (sessionId, payload) -> client
 			.invokeAgentRuntimeAsBytes(r -> r.agentRuntimeArn(runtimeArn)
