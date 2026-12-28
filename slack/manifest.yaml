@@ -12,6 +12,8 @@ oauth_config:
   scopes:
     bot:
       - app_mentions:read
+      - channels:read   # these two tell public channels from private ones,
+      - groups:read     # so that private channels keep their learnings
       - chat:write
       - reactions:write
 settings:

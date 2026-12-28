@@ -1,7 +1,9 @@
 package io.github.jahwag.slackagent;
 
 /**
- * Payload sent by the Slack gateway Lambda to /invocations.
+ * Payload sent by the Slack worker Lambda to /invocations.
+ *
+ * @param visibility who can read the channel: PUBLIC, PRIVATE or EXTERNAL
  */
-public record SlackPrompt(String prompt, String teamId, String userId, String channelId, String threadTs) {
+public record SlackPrompt(String prompt, String userId, String channelId, String threadTs, String visibility) {
 }

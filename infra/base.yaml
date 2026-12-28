@@ -14,12 +14,15 @@ Resources:
       EmptyOnDelete: true
       ImageScanningConfiguration:
         ScanOnPush: false
+      # The deployed image must never expire, also not after some failed deploys. Images share most layers, so
+      # keeping a few costs next to nothing.
       LifecyclePolicy:
         LifecyclePolicyText: |
-          {"rules":[{"rulePriority":1,"description":"keep last 2 images",
-            "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":2},
+          {"rules":[{"rulePriority":1,"description":"keep last 10 images",
+            "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},
             "action":{"type":"expire"}}]}
 
+  # Gateway jars do not expire: a rollback needs the jar of the previous deploy (about 17 MB each).
   ArtifactsBucket:
     Type: AWS::S3::Bucket
     Properties:
@@ -29,11 +32,6 @@ Resources:
         BlockPublicPolicy: true
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
-      LifecycleConfiguration:
-        Rules:
-          - Id: expire-old-artifacts
-            Status: Enabled
-            ExpirationInDays: 7
 
   # One secret for everything (Secrets Manager bills per secret). Real values are set with
   # `aws secretsmanager put-secret-value`, never in this template. Do not edit SecretString here:

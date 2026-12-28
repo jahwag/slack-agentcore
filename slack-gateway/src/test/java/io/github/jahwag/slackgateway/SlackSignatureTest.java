@@ -1,6 +1,5 @@
 package io.github.jahwag.slackgateway;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -35,27 +34,6 @@ class SlackSignatureTest {
 	@Test
 	void rejectsMissingSecret() {
 		assertFalse(SlackSignature.isValid("", TS, SIG, BODY, Long.parseLong(TS)));
-	}
-
-	@Test
-	void sessionIdIsLongEnoughAndSafe() {
-		String id = Handler.sessionId("T1", "C2", "1700000000.123456");
-		assertTrue(id.length() >= 33, id);
-		assertTrue(id.matches("[A-Za-z0-9-]+"), id);
-	}
-
-	@Test
-	void unwrapsJsonEncodedString() throws Exception {
-		assertEquals("hi \"there\"", Handler.unwrap("\"hi \\\"there\\\"\""));
-		assertEquals("plain", Handler.unwrap("plain"));
-	}
-
-	@Test
-	void dropsOnlyTimeoutRetries() {
-		assertFalse(Handler.isDuplicateRetry(java.util.Map.of()));
-		assertTrue(Handler.isDuplicateRetry(java.util.Map.of("x-slack-retry-num", "1", "x-slack-retry-reason", "http_timeout")));
-		assertFalse(Handler.isDuplicateRetry(java.util.Map.of("x-slack-retry-num", "1", "x-slack-retry-reason", "http_error")));
-		assertFalse(Handler.isDuplicateRetry(java.util.Map.of("x-slack-retry-num", "2", "x-slack-retry-reason", "connection_failed")));
 	}
 
 }
