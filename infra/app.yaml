@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: "2010-09-09"
-Description: slack-agentcore app - AgentCore Memory + Runtime, Slack gateway Lambda (SnapStart, Function URL)
+Description: slack-agentcore app - AgentCore Memory + Runtime, Slack gateway Lambdas (SnapStart) with a queue between them
 
 Parameters:
   Prefix:
@@ -16,7 +16,10 @@ Parameters:
     Type: String
   LambdaCodeKey:
     Type: String
-    Description: S3 key of the gateway jar (content-addressed, so a new key publishes a new SnapStart version)
+    Description: S3 key of the gateway jar
+  GatewayRevision:
+    Type: String
+    Description: Changes when the gateway code or this template changes, so that new Lambda versions are published
   LlmProvider:
     Type: String
     Default: bedrock-converse
@@ -27,22 +30,38 @@ Parameters:
   AnthropicModelId:
     Type: String
     Default: claude-opus-5-5
+  MaxConcurrentAnswers:
+    Type: Number
+    Default: 5
+    MinValue: 2
+    Description: How many mentions are answered at the same time. More wait in the queue. Also limits the cost of abuse.
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Optional. Gets an email when mentions fail.
+
+Conditions:
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
 
 Resources:
   # ------------------------------------------------------------------ AgentCore Memory
+  # Everything the bot has learned is in here, so it is kept when the stack is deleted.
   Memory:
     Type: AWS::BedrockAgentCore::Memory
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
     Properties:
       Name: slack_agentcore_memory
-      Description: Global learnings shared across all Slack channels, threads and users
+      Description: Thread history and learnings from Slack
       EventExpiryDuration: 7
       MemoryStrategies:
         - SemanticMemoryStrategy:
             Name: global_learnings
             Description: Durable facts, decisions and corrections learned from Slack conversations
-            # Static namespace (no {actorId}/{sessionId}) => one shared pool of learnings.
+            # The agent uses the actor "global" for public channels and the channel id for private and
+            # external ones, so only learnings from public channels are shared (see MemoryScope.java).
             Namespaces:
-              - /learnings/global/
+              - /learnings/{actorId}/
 
   # ------------------------------------------------------------------ AgentCore Runtime
   RuntimeRole:
@@ -90,16 +109,7 @@ Resources:
                   - "arn:aws:bedrock:*::foundation-model/*"
                   - !Sub "arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*"
               - Effect: Allow
-                Action:
-                  - bedrock-agentcore:CreateEvent
-                  - bedrock-agentcore:GetEvent
-                  - bedrock-agentcore:ListEvents
-                  - bedrock-agentcore:DeleteEvent
-                  - bedrock-agentcore:ListSessions
-                  - bedrock-agentcore:RetrieveMemoryRecords
-                  - bedrock-agentcore:ListMemoryRecords
-                  - bedrock-agentcore:GetMemoryRecord
-                  - bedrock-agentcore:GetMemory
+                Action: [bedrock-agentcore:CreateEvent, bedrock-agentcore:ListEvents, bedrock-agentcore:RetrieveMemoryRecords]
                 Resource: !GetAtt Memory.MemoryArn
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
@@ -124,7 +134,27 @@ Resources:
         ANTHROPIC_MODEL_ID: !Ref AnthropicModelId
         SECRET_ARN: !Ref SecretArn
 
-  # ------------------------------------------------------------------ Slack gateway Lambda
+  # ------------------------------------------------------------------ Queue between the Lambdas
+  # FIFO: drops Slack's retries of the same event and keeps the mentions in one thread in order.
+  MentionQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${Prefix}-mentions.fifo"
+      FifoQueue: true
+      VisibilityTimeout: 240   # must be longer than the worker timeout
+      MessageRetentionPeriod: 3600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt MentionDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  MentionDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub "${Prefix}-mentions-dead.fifo"
+      FifoQueue: true
+      MessageRetentionPeriod: 1209600
+
+  # ------------------------------------------------------------------ Ingress Lambda (Slack -> queue)
   GatewayLogGroup:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -147,20 +177,13 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: [logs:CreateLogStream, logs:PutLogEvents]
-                Resource: !Sub "${GatewayLogGroup.Arn}"
+                Resource: !GetAtt GatewayLogGroup.Arn
               - Effect: Allow
                 Action: [secretsmanager:GetSecretValue, secretsmanager:DescribeSecret]
                 Resource: !Ref SecretArn
               - Effect: Allow
-                Action: bedrock-agentcore:InvokeAgentRuntime
-                Resource:
-                  - !GetAtt AgentRuntime.AgentRuntimeArn
-                  - !Sub "${AgentRuntime.AgentRuntimeArn}/runtime-endpoint/*"
-              - Effect: Allow
-                Action: lambda:InvokeFunction
-                Resource:
-                  - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-gateway"
-                  - !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${Prefix}-gateway:*"
+                Action: [sqs:SendMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt MentionQueue.Arn
 
   GatewayFunction:
     Type: AWS::Lambda::Function
@@ -168,9 +191,9 @@ Resources:
       FunctionName: !Sub "${Prefix}-gateway"
       Runtime: java21
       Architectures: [arm64]
-      Handler: io.github.jahwag.slackgateway.Handler::handleRequest
+      Handler: io.github.jahwag.slackgateway.IngressHandler::handleRequest
       MemorySize: 512
-      Timeout: 120
+      Timeout: 15
       Role: !GetAtt GatewayRole.Arn
       Code:
         S3Bucket: !Ref ArtifactsBucket
@@ -182,16 +205,17 @@ Resources:
       Environment:
         Variables:
           SECRET_ARN: !Ref SecretArn
-          AGENT_RUNTIME_ARN: !GetAtt AgentRuntime.AgentRuntimeArn
-          SELF_QUALIFIER: live
+          QUEUE_URL: !Ref MentionQueue
+          REVISION: !Ref GatewayRevision
           JAVA_TOOL_OPTIONS: "-XX:+TieredCompilation -XX:TieredStopAtLevel=1"
 
-  # Version replacement is driven by the content-addressed code key + runtime ARN.
+  # A Lambda version is a frozen copy of code and settings. Changing the description creates a new one, so
+  # the revision makes every change to the code or this template reach the "live" alias.
   GatewayVersion:
     Type: AWS::Lambda::Version
     Properties:
       FunctionName: !Ref GatewayFunction
-      Description: !Sub "${LambdaCodeKey} ${AgentRuntime.AgentRuntimeId}"
+      Description: !Sub "revision ${GatewayRevision}"
 
   GatewayAlias:
     Type: AWS::Lambda::Alias
@@ -199,16 +223,6 @@ Resources:
       FunctionName: !Ref GatewayFunction
       FunctionVersion: !GetAtt GatewayVersion.Version
       Name: live
-
-  # The worker path must not retry: a retry would post a duplicate Slack reply.
-  GatewayAsyncConfig:
-    Type: AWS::Lambda::EventInvokeConfig
-    Properties:
-      FunctionName: !Ref GatewayFunction
-      Qualifier: live
-      MaximumRetryAttempts: 0
-      MaximumEventAgeInSeconds: 300
-    DependsOn: GatewayAlias
 
   GatewayUrl:
     Type: AWS::Lambda::Url
@@ -232,7 +246,177 @@ Resources:
       Principal: "*"
       InvokedViaFunctionUrl: true
 
+  # ------------------------------------------------------------------ Worker Lambda (queue -> agent -> Slack)
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${Prefix}-worker"
+      RetentionInDays: 3
+
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: worker
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt WorkerLogGroup.Arn
+              - Effect: Allow
+                Action: [secretsmanager:GetSecretValue, secretsmanager:DescribeSecret]
+                Resource: !Ref SecretArn
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt MentionQueue.Arn
+              - Effect: Allow
+                Action: bedrock-agentcore:InvokeAgentRuntime
+                Resource:
+                  - !GetAtt AgentRuntime.AgentRuntimeArn
+                  - !Sub "${AgentRuntime.AgentRuntimeArn}/runtime-endpoint/*"
+
+  WorkerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${Prefix}-worker"
+      Runtime: java21
+      Architectures: [arm64]
+      Handler: io.github.jahwag.slackgateway.WorkerHandler::handleRequest
+      MemorySize: 512
+      Timeout: 200
+      Role: !GetAtt WorkerRole.Arn
+      Code:
+        S3Bucket: !Ref ArtifactsBucket
+        S3Key: !Ref LambdaCodeKey
+      SnapStart:
+        ApplyOn: PublishedVersions
+      LoggingConfig:
+        LogGroup: !Ref WorkerLogGroup
+      Environment:
+        Variables:
+          SECRET_ARN: !Ref SecretArn
+          AGENT_RUNTIME_ARN: !GetAtt AgentRuntime.AgentRuntimeArn
+          REVISION: !Ref GatewayRevision
+          JAVA_TOOL_OPTIONS: "-XX:+TieredCompilation -XX:TieredStopAtLevel=1"
+
+  WorkerVersion:
+    Type: AWS::Lambda::Version
+    Properties:
+      FunctionName: !Ref WorkerFunction
+      Description: !Sub "revision ${GatewayRevision}"
+
+  WorkerAlias:
+    Type: AWS::Lambda::Alias
+    Properties:
+      FunctionName: !Ref WorkerFunction
+      FunctionVersion: !GetAtt WorkerVersion.Version
+      Name: live
+
+  WorkerQueueMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      FunctionName: !Ref WorkerAlias
+      EventSourceArn: !GetAtt MentionQueue.Arn
+      BatchSize: 1
+      ScalingConfig:
+        MaximumConcurrency: !Ref MaxConcurrentAnswers
+
+  # ------------------------------------------------------------------ Alarms
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlarmEmail
+    Properties:
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlarmEmail
+
+  # Both Lambdas log WorkerHandler.FAILURE_MARKER: the answer failed and the user was told, or the mention could
+  # not be queued and Slack will send it again.
+  UnqueuedMentionsMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref GatewayLogGroup
+      FilterPattern: MENTION_FAILED
+      MetricTransformations:
+        - MetricNamespace: !Ref Prefix
+          MetricName: FailedMentions
+          MetricValue: "1"
+
+  FailedMentionsMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref WorkerLogGroup
+      FilterPattern: MENTION_FAILED
+      MetricTransformations:
+        - MetricNamespace: !Ref Prefix
+          MetricName: FailedMentions
+          MetricValue: "1"
+
+  FailedMentionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-failed-mentions"
+      AlarmDescription: The bot could not answer. See the worker and gateway logs.
+      Namespace: !Ref Prefix
+      MetricName: FailedMentions
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
+  # Mentions are not being picked up. After an hour the queue drops them.
+  WaitingMentionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-waiting-mentions"
+      AlarmDescription: A mention has been waiting for 15 minutes. Is the queue trigger of the worker enabled?
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt MentionQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 900
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
+  # The worker crashed, or Slack was unavailable, three times for the same mention. The user got no reply at all.
+  LostMentionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-lost-mentions"
+      AlarmDescription: Mentions are in the dead-letter queue. See Troubleshooting in the README.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt MentionDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
 Outputs:
+  DeadLetterQueueUrl:
+    Value: !Ref MentionDeadLetterQueue
+  DeadLetterQueueArn:
+    Value: !GetAtt MentionDeadLetterQueue.Arn
   FunctionUrl:
     Value: !GetAtt GatewayUrl.FunctionUrl
   AgentRuntimeArn:

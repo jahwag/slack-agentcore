@@ -9,7 +9,7 @@
     <version>0.1.0</version>
   </parent>
   <artifactId>slack-gateway</artifactId>
-  <name>Slack Events API gateway Lambda (SnapStart)</name>
+  <name>Slack gateway Lambdas: ingress and worker (SnapStart)</name>
 
   <dependencies>
     <dependency>
@@ -45,7 +45,7 @@
     </dependency>
     <dependency>
       <groupId>software.amazon.awssdk</groupId>
-      <artifactId>lambda</artifactId>
+      <artifactId>sqs</artifactId>
       <exclusions>
         <exclusion><groupId>software.amazon.awssdk</groupId><artifactId>netty-nio-client</artifactId></exclusion>
         <exclusion><groupId>software.amazon.awssdk</groupId><artifactId>apache-client</artifactId></exclusion>
