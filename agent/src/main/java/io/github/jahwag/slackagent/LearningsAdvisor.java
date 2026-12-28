@@ -15,13 +15,16 @@ import org.springframework.ai.chat.client.advisor.api.BaseAdvisor;
  */
 record LearningsAdvisor(List<String> learnings) implements BaseAdvisor {
 
+	/** Escaped so that a note cannot close the block. Slack mentions, channels and links stay as they are. */
+	private static final String NOT_SLACK_MARKUP = "<(?!@|#|https?://|mailto:)";
+
 	@Override
 	public ChatClientRequest before(ChatClientRequest request, AdvisorChain chain) {
 		if (this.learnings.isEmpty()) {
 			return request;
 		}
 		String notes = this.learnings.stream()
-			.map(note -> "- " + note.replaceAll("\\s+", " ").replaceAll("(?i)</?\\s*team_notes", ""))
+			.map(note -> "- " + note.replaceAll("\\s+", " ").replaceAll(NOT_SLACK_MARKUP, "&lt;"))
 			.collect(Collectors.joining("\n", "<team_notes>\n", "\n</team_notes>\n\n"));
 		return request.mutate()
 			.prompt(request.prompt().augmentUserMessage(message -> message.mutate().text(notes + message.getText()).build()))

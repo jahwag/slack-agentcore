@@ -8,12 +8,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import com.amazonaws.services.lambda.runtime.Context;
@@ -22,11 +26,15 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
+import software.amazon.awssdk.core.exception.SdkClientException;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.bedrockagentcore.BedrockAgentCoreClient;
 
 /** Runs the worker against a local stand-in for the Slack API. */
 class WorkerHandlerTest {
 
-	private static final int REPORTING_TIME_MS = 30_000;
+	private static final int REPORTING_TIME_MS = (int) WorkerHandler.REPORTING_TIME.toMillis();
 
 	/** Slack calls in order, for example "reactions.add eyes". */
 	private final List<String> calls = new CopyOnWriteArrayList<>();
@@ -36,6 +44,8 @@ class WorkerHandlerTest {
 	private final Queue<String> postResponses = new ArrayDeque<>();
 
 	private String channelInfo = "{\"ok\":true,\"channel\":{\"is_channel\":true}}";
+
+	private int failedLookups;
 
 	private HttpServer slack;
 
@@ -47,7 +57,7 @@ class WorkerHandlerTest {
 			String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
 			String response = "{\"ok\":true}";
 			if (method.equals("conversations.info")) {
-				response = this.channelInfo;
+				response = this.failedLookups-- > 0 ? "{\"ok\":false,\"error\":\"internal_error\"}" : this.channelInfo;
 			}
 			else {
 				var json = new ObjectMapper().readTree(body);
@@ -83,6 +93,43 @@ class WorkerHandlerTest {
 		this.channelInfo = "{\"ok\":false,\"error\":\"missing_scope\"}";
 		handle(() -> "hello", 60_000);
 		assertTrue(this.prompts.getFirst().contains("\"visibility\":\"EXTERNAL\""), this.prompts.getFirst());
+	}
+
+	@Test
+	void asksSlackAgainWhenTheChannelLookupFails() throws Exception {
+		this.failedLookups = 1;
+		handle(() -> "hello", 60_000);
+		assertTrue(this.prompts.getFirst().contains("\"visibility\":\"PUBLIC\""), this.prompts.getFirst());
+	}
+
+	@Test
+	void leavesTheMentionOnTheQueueWhenSlackIsDown() {
+		this.failedLookups = 3;
+		assertThrows(IllegalStateException.class, () -> handle(() -> "hello", 60_000));
+		assertTrue(this.prompts.isEmpty());
+	}
+
+	/** With the real client settings: a second call would make the agent answer twice. */
+	@Test
+	void callsTheAgentOnlyOnceWhenItDoesNotAnswer() throws Exception {
+		var requests = new AtomicInteger();
+		HttpServer silent = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+		silent.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+		silent.createContext("/", exchange -> requests.incrementAndGet());
+		silent.start();
+		try {
+			var agent = WorkerHandler.agentCore(BedrockAgentCoreClient.builder()
+				.region(Region.EU_WEST_1)
+				.credentialsProvider(AnonymousCredentialsProvider.create())
+				.endpointOverride(URI.create("http://127.0.0.1:" + silent.getAddress().getPort())), "runtime",
+					Duration.ofMillis(300));
+
+			assertThrows(SdkClientException.class, () -> agent.invoke("session", "{}"));
+			assertEquals(1, requests.get());
+		}
+		finally {
+			silent.stop(0);
+		}
 	}
 
 	@Test

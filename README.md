@@ -50,8 +50,9 @@ Runs on AWS: Java 21 Lambdas receive Slack events and hand them to an agent on
 - **A queue in between.** It drops Slack's retries, keeps the mentions in a thread in order, and holds the rest
   when it is busy (at most 5 answers at the same time). A mention that crashes the worker is tried again. After
   three times it goes to a dead-letter queue and raises an alarm.
-- **One small VM per thread.** AgentCore starts the agent container on demand for each Slack thread and stops it
-  after 15 minutes without messages. The history is in AgentCore Memory, so the thread can continue later.
+- **One small VM per thread.** AgentCore starts the app once when you deploy and takes a snapshot. Each Slack
+  thread gets its own VM, restored from that snapshot, which stops after 15 minutes without messages. The history
+  is in AgentCore Memory, so the thread can continue later.
 - **Thread memory.** Each Slack thread is a conversation: the bot sees its last 30 messages, for up to 7 days.
 - **Learnings.** AgentCore extracts facts from conversations in the background, which takes about **a minute**.
   Every question uses the 10 most relevant ones. Who gets to see them depends on the channel:
@@ -206,6 +207,9 @@ Default: **Claude Haiku 4.5 on Amazon Bedrock** (cheap and fast, paid from your 
 | Use a different Bedrock model | `BEDROCK_MODEL_ID=eu.anthropic.claude-sonnet-4-6 scripts/deploy.sh` |
 | Use Claude Opus 5.5 on Bedrock | `BEDROCK_MODEL_ID=eu.anthropic.claude-opus-5-5 scripts/deploy.sh` |
 | Use my **Anthropic API key** instead | `scripts/set-slack-secrets.sh` (paste the key), then `LLM_PROVIDER=anthropic scripts/deploy.sh` |
+| Go back to Bedrock | `LLM_PROVIDER=bedrock-converse scripts/deploy.sh` |
+
+Later deploys keep your choice.
 
 List the Claude models available in your region:
 ```bash
@@ -230,8 +234,8 @@ Built to stay cheap, and close to $0 when nobody's talking to it:
 | SQS | first million requests per month are free |
 | Secrets Manager | a single secret (~$0.40/month) |
 | AgentCore Memory | one strategy; raw conversation events expire after 7 days |
-| ECR / S3 | keeps the last 10 images, which share most of their data / about 17 MB per deploy |
-| CloudWatch | 3-day log retention, two alarms |
+| ECR / S3 | keeps the last 10 images, which share most of their data / about 15 MB per deploy |
+| CloudWatch | 3-day log retention, three alarms |
 | Not used | VPC, NAT gateway, API Gateway, DynamoDB |
 
 Your main cost is **model tokens**. Haiku is the cheapest choice; Opus costs much more per message.
@@ -251,26 +255,34 @@ aws cloudformation delete-stack --stack-name slack-agentcore-base
 aws bedrock-agentcore-control delete-memory --memory-id $MEMORY_ID    # deletes everything it has learned
 ```
 
-The memory is not deleted with the stack, so you cannot lose it by accident. As long as it exists, a new
-`scripts/deploy.sh` fails because the name is taken.
+The memory is not deleted with the stack, so you cannot lose it by accident. A new `scripts/deploy.sh` cannot reuse
+it and fails while it exists, because the name is taken. To move what it has learned to a new installation:
+
+```bash
+scripts/learnings.sh export learnings.json $MEMORY_ID
+aws bedrock-agentcore-control delete-memory --memory-id $MEMORY_ID    # check learnings.json first
+scripts/deploy.sh
+scripts/learnings.sh import learnings.json
+```
 
 ---
 
 ## Upgrading
 
-From a version without the worker Lambda (before December 2026):
+A version without the worker Lambda (before December 2026) cannot be updated in place, because the memory is
+organized differently now. `scripts/deploy.sh` stops if it finds one. Replace it:
 
-1. **Back up what it has learned** (the deploy changes how memory is organized):
+1. **Save what it has learned:** `scripts/learnings.sh export learnings.json`. Check the file: everything in it
+   will be shared, including what was learned in private channels until now. Remove what should not be.
+2. **Delete the old version.** This also deletes its memory:
    ```bash
-   aws bedrock-agentcore list-memory-records --memory-id $MEMORY_ID --namespace /learnings/global/ > learnings.json
+   aws cloudformation delete-stack --stack-name slack-agentcore-app
+   aws cloudformation wait stack-delete-complete --stack-name slack-agentcore-app
    ```
-   Everything in there stays shared, including what was learned in private channels until now. Delete
-   what should not be ([how](#using-the-bot)).
-2. **Update the Slack app:** in the app settings, open **App Manifest**, replace it with the output of
-   `scripts/slack-manifest.sh`, save, and reinstall the app when Slack asks. Without the new scopes the bot still
-   answers, but treats every channel as external and shares nothing.
-3. **Deploy:** `scripts/deploy.sh`. The Function URL stays the same. Threads that are already going start with an
-   empty history.
+3. **Deploy and restore:** `scripts/deploy.sh`, then `scripts/learnings.sh import learnings.json`. If you used
+   another model or the Anthropic key, [choose it again](#changing-the-model). Your Slack secrets are kept.
+4. **Update the Slack app,** because the URL and the permissions change: in the app settings, open **App Manifest**,
+   replace it with the output of `scripts/slack-manifest.sh`, save, and reinstall the app when Slack asks.
 
 ---
 
@@ -281,12 +293,27 @@ From a version without the worker Lambda (before December 2026):
 | Request URL won't verify | Run `scripts/set-slack-secrets.sh` again (check it's the **Signing** Secret), wait 5 min, click Retry |
 | No 👀 when you mention it | Is the bot in the channel (`/invite @AgentCore`)? Is `app_mention` listed under *Event Subscriptions → Subscribe to bot events*? |
 | 👀 then ❌ and a ⚠️ message | The agent failed, usually model access. Check the agent log (below) |
-| 👀 stays | The worker crashed. It tries again after 4 minutes, three times in total. Check the worker log |
+| 👀 stays | The worker crashed or Slack was unavailable. It tries again after 4 minutes, three times in total. Check the worker log |
+| The alarm `lost-mentions` is on | A mention failed three times. See [Lost mentions](#lost-mentions) |
 | It takes a while before 👀 appears | More than 5 answers in progress. Allow more: `MAX_CONCURRENT_ANSWERS=10 scripts/deploy.sh` |
 | It doesn't know what you taught it | Wait about a minute: learning happens in the background. Taught in a private channel? Then only that channel knows |
 | It shares nothing between public channels | Does the worker log say `missing_scope`? Add `channels:read` and `groups:read`, then reinstall the Slack app |
 
-**Logs:**
+### Lost mentions
+
+They wait in the dead-letter queue for 14 days, and the alarm stays on until the queue is empty. Fix the cause
+(see the worker log), then send them to the worker again, or throw them away:
+
+```bash
+out() { aws cloudformation describe-stacks --stack-name slack-agentcore-app \
+  --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text; }
+
+aws sqs start-message-move-task --source-arn $(out DeadLetterQueueArn)    # try again
+aws sqs purge-queue --queue-url $(out DeadLetterQueueUrl)                 # or throw away
+```
+
+### Logs
+
 ```bash
 aws logs tail /aws/lambda/slack-agentcore-gateway --since 15m                       # ingress: Slack to queue
 aws logs tail /aws/lambda/slack-agentcore-worker --since 15m                        # worker: queue to agent to Slack
@@ -305,6 +332,7 @@ aws logs tail $(aws logs describe-log-groups --log-group-name-prefix /aws/bedroc
 | `infra/base.yaml` | CloudFormation: container registry, artifacts bucket, the secret |
 | `infra/app.yaml` | CloudFormation: Memory, Runtime, IAM roles, queue, Lambdas, Function URL, alarms |
 | `scripts/deploy.sh` | Build + deploy everything |
+| `scripts/learnings.sh` | Save and restore what the bot has learned |
 | `scripts/set-slack-secrets.sh` | Store Slack/Anthropic credentials in Secrets Manager |
 | `scripts/slack-manifest.sh` | Print the Slack manifest with your Function URL |
 | `slack/manifest.yaml` | Slack app manifest template |

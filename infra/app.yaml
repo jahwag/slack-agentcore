@@ -109,16 +109,7 @@ Resources:
                   - "arn:aws:bedrock:*::foundation-model/*"
                   - !Sub "arn:aws:bedrock:*:${AWS::AccountId}:inference-profile/*"
               - Effect: Allow
-                Action:
-                  - bedrock-agentcore:CreateEvent
-                  - bedrock-agentcore:GetEvent
-                  - bedrock-agentcore:ListEvents
-                  - bedrock-agentcore:DeleteEvent
-                  - bedrock-agentcore:ListSessions
-                  - bedrock-agentcore:RetrieveMemoryRecords
-                  - bedrock-agentcore:ListMemoryRecords
-                  - bedrock-agentcore:GetMemoryRecord
-                  - bedrock-agentcore:GetMemory
+                Action: [bedrock-agentcore:CreateEvent, bedrock-agentcore:ListEvents, bedrock-agentcore:RetrieveMemoryRecords]
                 Resource: !GetAtt Memory.MemoryArn
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
@@ -219,7 +210,7 @@ Resources:
           JAVA_TOOL_OPTIONS: "-XX:+TieredCompilation -XX:TieredStopAtLevel=1"
 
   # A Lambda version is a frozen copy of code and settings. Changing the description creates a new one, so
-  # the revision makes every change reach the "live" alias.
+  # the revision makes every change to the code or this template reach the "live" alias.
   GatewayVersion:
     Type: AWS::Lambda::Version
     Properties:
@@ -299,7 +290,7 @@ Resources:
       Architectures: [arm64]
       Handler: io.github.jahwag.slackgateway.WorkerHandler::handleRequest
       MemorySize: 512
-      Timeout: 180
+      Timeout: 200
       Role: !GetAtt WorkerRole.Arn
       Code:
         S3Bucket: !Ref ArtifactsBucket
@@ -346,7 +337,18 @@ Resources:
         - Protocol: email
           Endpoint: !Ref AlarmEmail
 
-  # The user was told that the answer failed (WorkerHandler.FAILURE_MARKER).
+  # Both Lambdas log WorkerHandler.FAILURE_MARKER: the answer failed and the user was told, or the mention could
+  # not be queued and Slack will send it again.
+  UnqueuedMentionsMetric:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref GatewayLogGroup
+      FilterPattern: MENTION_FAILED
+      MetricTransformations:
+        - MetricNamespace: !Ref Prefix
+          MetricName: FailedMentions
+          MetricValue: "1"
+
   FailedMentionsMetric:
     Type: AWS::Logs::MetricFilter
     Properties:
@@ -361,7 +363,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub "${Prefix}-failed-mentions"
-      AlarmDescription: The bot could not answer. See the worker log.
+      AlarmDescription: The bot could not answer. See the worker and gateway logs.
       Namespace: !Ref Prefix
       MetricName: FailedMentions
       Statistic: Sum
@@ -372,12 +374,31 @@ Resources:
       TreatMissingData: notBreaching
       AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
 
+  # Mentions are not being picked up. After an hour the queue drops them.
+  WaitingMentionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${Prefix}-waiting-mentions"
+      AlarmDescription: A mention has been waiting for 15 minutes. Is the queue trigger of the worker enabled?
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt MentionQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 900
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
+
   # The worker crashed three times on the same mention, so the user got no reply at all.
   LostMentionsAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub "${Prefix}-lost-mentions"
-      AlarmDescription: Mentions are in the dead-letter queue. See the worker log.
+      AlarmDescription: Mentions are in the dead-letter queue. See Troubleshooting in the README.
       Namespace: AWS/SQS
       MetricName: ApproximateNumberOfMessagesVisible
       Dimensions:
@@ -392,6 +413,10 @@ Resources:
       AlarmActions: !If [HasAlarmEmail, [!Ref AlarmTopic], !Ref AWS::NoValue]
 
 Outputs:
+  DeadLetterQueueUrl:
+    Value: !Ref MentionDeadLetterQueue
+  DeadLetterQueueArn:
+    Value: !GetAtt MentionDeadLetterQueue.Arn
   FunctionUrl:
     Value: !GetAtt GatewayUrl.FunctionUrl
   AgentRuntimeArn:

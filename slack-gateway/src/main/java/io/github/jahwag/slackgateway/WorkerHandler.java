@@ -16,6 +16,7 @@ import org.crac.Resource;
 import software.amazon.awssdk.core.SdkBytes;
 import software.amazon.awssdk.http.urlconnection.UrlConnectionHttpClient;
 import software.amazon.awssdk.services.bedrockagentcore.BedrockAgentCoreClient;
+import software.amazon.awssdk.services.bedrockagentcore.BedrockAgentCoreClientBuilder;
 import software.amazon.awssdk.services.secretsmanager.SecretsManagerClient;
 
 /**
@@ -29,8 +30,8 @@ public class WorkerHandler implements RequestHandler<Map<String, Object>, Void>,
 	/** infra/app.yaml counts log lines starting with this and raises an alarm. */
 	static final String FAILURE_MARKER = "MENTION_FAILED";
 
-	/** Time kept free before the Lambda timeout, to tell the user that the agent took too long. */
-	private static final Duration REPORTING_TIME = Duration.ofSeconds(30);
+	/** Time kept free before the Lambda timeout, enough for the slowest way to report a failure in Slack. */
+	static final Duration REPORTING_TIME = Duration.ofSeconds(45);
 
 	private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -50,22 +51,31 @@ public class WorkerHandler implements RequestHandler<Map<String, Object>, Void>,
 	}
 
 	public WorkerHandler() {
-		var http = UrlConnectionHttpClient.builder()
-			.connectionTimeout(Duration.ofSeconds(5))
-			.socketTimeout(Duration.ofSeconds(150))
-			.build();
-		String runtimeArn = System.getenv("AGENT_RUNTIME_ARN");
-		BedrockAgentCoreClient agentCore = BedrockAgentCoreClient.builder().httpClient(http).build();
-		this.secrets = Secrets.fromSecretsManager(SecretsManagerClient.builder().httpClient(http).build());
+		this.secrets = Secrets.fromSecretsManager(SecretsManagerClient.builder()
+			.httpClient(UrlConnectionHttpClient.builder().socketTimeout(Duration.ofSeconds(5)).build())
+			.build());
 		this.slack = new SlackApi("https://slack.com/api/");
-		this.agent = (sessionId, payload) -> agentCore
+		this.agent = agentCore(BedrockAgentCoreClient.builder(), System.getenv("AGENT_RUNTIME_ARN"),
+				Duration.ofSeconds(160));
+		Core.getGlobalContext().register(this);
+	}
+
+	/** One attempt only: the agent may still be working on a call that timed out, and would answer twice. */
+	static Agent agentCore(BedrockAgentCoreClientBuilder builder, String runtimeArn, Duration readTimeout) {
+		BedrockAgentCoreClient client = builder
+			.httpClient(UrlConnectionHttpClient.builder()
+				.connectionTimeout(Duration.ofSeconds(5))
+				.socketTimeout(readTimeout)
+				.build())
+			.overrideConfiguration(o -> o.retryStrategy(retry -> retry.maxAttempts(1)))
+			.build();
+		return (sessionId, payload) -> client
 			.invokeAgentRuntimeAsBytes(r -> r.agentRuntimeArn(runtimeArn)
 				.runtimeSessionId(sessionId)
 				.contentType("application/json")
 				.accept("application/json")
 				.payload(SdkBytes.fromUtf8String(payload)))
 			.asUtf8String();
-		Core.getGlobalContext().register(this);
 	}
 
 	WorkerHandler(Secrets secrets, SlackApi slack, Agent agent) {
@@ -91,9 +101,11 @@ public class WorkerHandler implements RequestHandler<Map<String, Object>, Void>,
 	private void answer(Mention mention, Context context) throws Exception {
 		String token = this.secrets.get("botToken");
 		this.slack.react(token, mention.channel(), mention.ts(), "eyes", true);
+		// Before the agent is called it is safe to fail and let the queue try again.
+		Visibility visibility = this.slack.visibility(token, mention.channel());
 		String outcome = "white_check_mark";
 		try {
-			String answer = ask(mention, this.slack.visibility(token, mention.channel()), context);
+			String answer = ask(mention, visibility, context);
 			this.slack.postInThread(token, mention.channel(), mention.threadTs(),
 					answer.isBlank() ? "_(no answer)_" : answer);
 		}
@@ -113,7 +125,13 @@ public class WorkerHandler implements RequestHandler<Map<String, Object>, Void>,
 				visibility.name()));
 		// A blocking read cannot be interrupted, so the wait is limited here and not by the SDK timeout.
 		var call = this.agentCalls.submit(() -> this.agent.invoke(mention.sessionId(), payload));
-		return unwrap(call.get(context.getRemainingTimeInMillis() - REPORTING_TIME.toMillis(), TimeUnit.MILLISECONDS));
+		try {
+			long wait = context.getRemainingTimeInMillis() - REPORTING_TIME.toMillis();
+			return unwrap(call.get(wait, TimeUnit.MILLISECONDS));
+		}
+		finally {
+			call.cancel(true);
+		}
 	}
 
 	private void apologize(String token, Mention mention, Exception cause) {

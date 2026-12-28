@@ -22,7 +22,7 @@ Resources:
             "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":10},
             "action":{"type":"expire"}}]}
 
-  # Gateway jars do not expire: a rollback needs the jar of the previous deploy (about 17 MB each).
+  # Gateway jars do not expire: a rollback needs the jar of the previous deploy (about 15 MB each).
   ArtifactsBucket:
     Type: AWS::S3::Bucket
     Properties:

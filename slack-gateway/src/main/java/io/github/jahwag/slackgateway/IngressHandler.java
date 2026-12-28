@@ -56,7 +56,7 @@ public class IngressHandler implements RequestHandler<Map<String, Object>, Map<S
 		}
 		catch (Exception ex) {
 			// Slack retries on a 500, so a mention that could not be queued is not lost.
-			System.out.println("Could not accept the Slack event: " + ex);
+			System.out.println(WorkerHandler.FAILURE_MARKER + " could not accept the Slack event: " + ex);
 			ex.printStackTrace(System.out);
 			return http(500, "error");
 		}

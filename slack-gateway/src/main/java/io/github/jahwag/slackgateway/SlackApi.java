@@ -9,6 +9,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Map;
+import java.util.Set;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -19,6 +20,9 @@ final class SlackApi {
 	private static final ObjectMapper JSON = new ObjectMapper();
 
 	private static final Duration TIMEOUT = Duration.ofSeconds(5);
+
+	private static final Set<String> TEMPORARY_ERRORS = Set.of("fatal_error", "internal_error", "ratelimited",
+			"request_timeout", "service_unavailable");
 
 	private final HttpClient http = HttpClient.newBuilder().connectTimeout(TIMEOUT).build();
 
@@ -46,21 +50,30 @@ final class SlackApi {
 	}
 
 	/**
-	 * Decides who may share what is learned in a channel. When Slack does not tell, the channel is treated as
-	 * external, which keeps its learnings to itself.
+	 * Decides who may share what is learned in a channel. If Slack refuses to tell, the channel is treated as
+	 * external, which keeps its learnings to itself. Throws if Slack is unavailable: guessing would switch the
+	 * thread to another memory.
 	 */
-	Visibility visibility(String token, String channel) {
-		try {
-			HttpRequest request = request(token,
-					"conversations.info?channel=" + URLEncoder.encode(channel, StandardCharsets.UTF_8))
-				.GET()
-				.build();
-			return Visibility.of(requireOk("conversations.info", sendPatiently(request)).path("channel"));
-		}
-		catch (Exception ex) {
-			System.out.println("Treating channel " + channel + " as external, its learnings are not shared. "
-					+ "On missing_scope: add channels:read and groups:read to the Slack app and reinstall it. " + ex);
-			return Visibility.EXTERNAL;
+	Visibility visibility(String token, String channel) throws Exception {
+		HttpRequest request = request(token,
+				"conversations.info?channel=" + URLEncoder.encode(channel, StandardCharsets.UTF_8))
+			.GET()
+			.build();
+		for (int attempt = 1;; attempt++) {
+			try {
+				return Visibility.of(requireOk("conversations.info", sendPatiently(request)).path("channel"));
+			}
+			catch (Refused ex) {
+				System.out.println("Treating channel " + channel + " as external, its learnings are not shared. "
+						+ "On missing_scope: add channels:read and groups:read to the Slack app and reinstall it. " + ex);
+				return Visibility.EXTERNAL;
+			}
+			catch (IOException ex) {
+				if (attempt == 3) {
+					throw ex;
+				}
+				Thread.sleep(Duration.ofSeconds(1));
+			}
 		}
 	}
 
@@ -97,9 +110,20 @@ final class SlackApi {
 		}
 		JsonNode body = JSON.readTree(response.body());
 		if (!body.path("ok").asBoolean(false)) {
-			throw new IOException("Slack " + method + " failed: " + body.path("error").asText("unknown error"));
+			String error = body.path("error").asText("unknown error");
+			String message = "Slack " + method + " failed: " + error;
+			throw TEMPORARY_ERRORS.contains(error) ? new IOException(message) : new Refused(message);
 		}
 		return body;
+	}
+
+	/** Slack understood the request and said no, so trying again does not help. */
+	private static final class Refused extends IOException {
+
+		Refused(String message) {
+			super(message);
+		}
+
 	}
 
 }
