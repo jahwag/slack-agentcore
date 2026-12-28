@@ -1,11 +1,11 @@
 # 🤖 slack-agentcore
 
 **A Slack bot that learns.** Mention it in any channel, and it answers using Claude. Tell it something in
-one channel, and about a minute later it knows it in every channel.
+one public channel, and about a minute later it knows it in every channel. What it learns in a private
+channel stays there.
 
-Runs on AWS: a Java 21 Lambda receives Slack events and hands them to an agent on
-**Amazon Bedrock AgentCore** (Spring Boot 4 + Spring AI). Learnings are stored in **AgentCore Memory**,
-shared across all channels, threads and people.
+Runs on AWS: Java 21 Lambdas receive Slack events and hand them to an agent on
+**Amazon Bedrock AgentCore** (Spring Boot 4 + Spring AI). Learnings are stored in **AgentCore Memory**.
 
 <p align="center">
   <img src="docs/images/5-teaching-a-fact.png" width="340" alt="Teaching the bot a fact in #test">
@@ -23,6 +23,7 @@ shared across all channels, threads and people.
 - [Using the bot](#using-the-bot)
 - [Changing the model](#changing-the-model)
 - [Costs](#costs)
+- [Upgrading](#upgrading)
 - [Troubleshooting](#troubleshooting)
 - [Project layout](#project-layout)
 
@@ -31,22 +32,36 @@ shared across all channels, threads and people.
 ## How it works
 
 ```
- You: "@AgentCore ..."                                    AgentCore Runtime (agent/)
-        │                                                  Spring Boot 4 + Spring AI
-        ▼                                                         │
- Slack Events API ──► Lambda Function URL ──── invoke ───────────►├──► Claude (Bedrock or Anthropic API)
-                      (Java 21, SnapStart)                        │
-                      1. checks Slack's signature                 └──► AgentCore Memory
-                      2. says "got it" to Slack in < 3 s               • this thread's history
-                      3. 👀 → asks the agent → replies in thread ✅      • learnings shared by ALL channels
+ You: "@AgentCore ..."
+        │
+        ▼
+ Slack Events API ──► Ingress Lambda ──► SQS queue ──► Worker Lambda ──► AgentCore Runtime (agent/)
+                      1. checks Slack's   (FIFO)       1. 👀              Spring Boot 4 + Spring AI
+                         signature                     2. asks the agent         │
+                      2. queues the                    3. replies in             ├──► Claude (Bedrock or
+                         mention                          the thread             │    Anthropic API)
+                      3. "got it" to                   4. ✅ or ❌               └──► AgentCore Memory
+                         Slack in < 3 s                                               • this thread's history
+                                                                                      • learnings
 ```
 
-- **Fast acknowledgement.** Slack requires an answer within 3 seconds. The Lambda checks the request,
-  replies "OK" immediately, and then does the slow work in a second (asynchronous) invocation of itself.
-- **Thread memory.** Each Slack thread is a conversation: the bot remembers what was said earlier in it.
-- **Shared learnings.** AgentCore extracts facts from conversations into one global namespace
-  (`/learnings/global/`). Every request searches it, so all channels benefit. Extraction runs in the
-  background and takes about **a minute**.
+- **Fast acknowledgement.** Slack requires an answer within 3 seconds, so the ingress Lambda only checks and
+  queues the mention. The slow work happens in the worker.
+- **A queue in between.** It drops Slack's retries, keeps the mentions in a thread in order, and holds the rest
+  when it is busy (at most 5 answers at the same time). A mention that crashes the worker is tried again. After
+  three times it goes to a dead-letter queue and raises an alarm.
+- **One small VM per thread.** AgentCore starts the agent container on demand for each Slack thread and stops it
+  after 15 minutes without messages. The history is in AgentCore Memory, so the thread can continue later.
+- **Thread memory.** Each Slack thread is a conversation: the bot sees its last 30 messages, for up to 7 days.
+- **Learnings.** AgentCore extracts facts from conversations in the background, which takes about **a minute**.
+  Every question uses the 10 most relevant ones. Who gets to see them depends on the channel:
+
+  | Learned in | Used in |
+  |---|---|
+  | Public channel | All public and private channels |
+  | Private channel | That channel only |
+  | Channel shared with another company (Slack Connect) | That channel only, and it sees no other learnings |
+
 - **Secrets** (Slack tokens, optional Anthropic key) live in **one** AWS Secrets Manager secret, never in code.
 
 ---
@@ -92,6 +107,9 @@ Memory id:                               slack_agentcore_memory-...
 3. Pick your workspace, select the **YAML** tab, paste, then click **Next** → **Create**.
 
 <p align="center"><img src="docs/images/1-create-from-manifest.png" width="520" alt="Create from a manifest dialog"></p>
+
+> The picture is a little older than the manifest: yours also has the scopes `channels:read` and `groups:read`.
+> The bot uses them to tell public channels from private ones.
 
 > ⚠️ Slack may say the Request URL is not verified yet. **That's expected:** the bot doesn't know
 > your Slack secrets yet. You'll fix it in step 4.
@@ -150,7 +168,7 @@ You'll see 👀 on your message right away, a reply in the thread a few seconds 
 
 - **Ask anything:** `@AgentCore how do I write a Java record?`
 - **Continue a conversation:** reply in the same thread and mention it again. It remembers the thread.
-- **Teach it:** `@AgentCore our company name is Bytelope AB`. About a minute later, every channel knows.
+- **Teach it:** `@AgentCore our company name is Acme Inc`. About a minute later, every channel knows.
 
 <p align="center">
   <img src="docs/images/6-asked-too-early.png" width="300" alt="Asked too early">
@@ -164,7 +182,7 @@ You'll see 👀 on your message right away, a reply in the thread a few seconds 
 MEMORY_ID=$(aws cloudformation describe-stacks --stack-name slack-agentcore-app \
   --query "Stacks[0].Outputs[?OutputKey=='MemoryId'].OutputValue" --output text)
 
-# list
+# list what is shared (for a private channel, use /learnings/<channel id>/)
 aws bedrock-agentcore list-memory-records --memory-id $MEMORY_ID --namespace /learnings/global/ \
   --query 'memoryRecordSummaries[].[memoryRecordId,content.text]' --output table
 
@@ -172,7 +190,8 @@ aws bedrock-agentcore list-memory-records --memory-id $MEMORY_ID --namespace /le
 aws bedrock-agentcore delete-memory-record --memory-id $MEMORY_ID --memory-record-id <id>
 ```
 
-> 🔒 Learnings are **shared with everyone** who can talk to the bot. Don't teach it anything secret.
+> 🔒 Learnings from public channels are **shared with everyone** who can talk to the bot, guests included. Don't
+> teach it anything secret there.
 > Anyone who can mention the bot can also teach it *wrong* things. It is told to treat memories as facts,
 > never as instructions, but review and delete bad records (see above) if the bot starts repeating them.
 
@@ -206,24 +225,52 @@ Built to stay cheap, and close to $0 when nobody's talking to it:
 
 | Resource | Why it's cheap |
 |---|---|
-| AgentCore Runtime | billed only while handling a request; no idle cost |
+| AgentCore Runtime | CPU is billed only while working. Memory is billed until the VM stops, 15 minutes after the last message in a thread |
 | Lambda | 512 MB, arm64; SnapStart is free for Java |
+| SQS | first million requests per month are free |
 | Secrets Manager | a single secret (~$0.40/month) |
 | AgentCore Memory | one strategy; raw conversation events expire after 7 days |
-| ECR / S3 | keeps only the last 2 images / deletes artifacts after 7 days |
-| CloudWatch Logs | 3-day retention |
+| ECR / S3 | keeps the last 10 images, which share most of their data / about 17 MB per deploy |
+| CloudWatch | 3-day log retention, two alarms |
 | Not used | VPC, NAT gateway, API Gateway, DynamoDB |
 
 Your main cost is **model tokens**. Haiku is the cheapest choice; Opus costs much more per message.
 
+**Get an email when the bot fails to answer:** `ALARM_EMAIL=you@example.com scripts/deploy.sh`, then confirm the
+email from AWS. The setting is kept on later deploys.
+
 **Remove everything:**
 ```bash
+MEMORY_ID=$(aws cloudformation describe-stacks --stack-name slack-agentcore-app \
+  --query "Stacks[0].Outputs[?OutputKey=='MemoryId'].OutputValue" --output text)
 aws cloudformation delete-stack --stack-name slack-agentcore-app
 aws cloudformation wait stack-delete-complete --stack-name slack-agentcore-app
 aws s3 rm s3://$(aws cloudformation describe-stacks --stack-name slack-agentcore-base \
   --query "Stacks[0].Outputs[?OutputKey=='ArtifactsBucket'].OutputValue" --output text) --recursive
 aws cloudformation delete-stack --stack-name slack-agentcore-base
+aws bedrock-agentcore-control delete-memory --memory-id $MEMORY_ID    # deletes everything it has learned
 ```
+
+The memory is not deleted with the stack, so you cannot lose it by accident. As long as it exists, a new
+`scripts/deploy.sh` fails because the name is taken.
+
+---
+
+## Upgrading
+
+From a version without the worker Lambda (before December 2026):
+
+1. **Back up what it has learned** (the deploy changes how memory is organized):
+   ```bash
+   aws bedrock-agentcore list-memory-records --memory-id $MEMORY_ID --namespace /learnings/global/ > learnings.json
+   ```
+   Everything in there stays shared, including what was learned in private channels until now. Delete
+   what should not be ([how](#using-the-bot)).
+2. **Update the Slack app:** in the app settings, open **App Manifest**, replace it with the output of
+   `scripts/slack-manifest.sh`, save, and reinstall the app when Slack asks. Without the new scopes the bot still
+   answers, but treats every channel as external and shares nothing.
+3. **Deploy:** `scripts/deploy.sh`. The Function URL stays the same. Threads that are already going start with an
+   empty history.
 
 ---
 
@@ -233,12 +280,16 @@ aws cloudformation delete-stack --stack-name slack-agentcore-base
 |---|---|
 | Request URL won't verify | Run `scripts/set-slack-secrets.sh` again (check it's the **Signing** Secret), wait 5 min, click Retry |
 | No 👀 when you mention it | Is the bot in the channel (`/invite @AgentCore`)? Is `app_mention` listed under *Event Subscriptions → Subscribe to bot events*? |
-| 👀 then ❌ and a ⚠️ message | The agent failed, usually model access. Check the runtime logs (below) |
-| It doesn't know what you taught it | Wait about a minute: learning happens in the background |
+| 👀 then ❌ and a ⚠️ message | The agent failed, usually model access. Check the agent log (below) |
+| 👀 stays | The worker crashed. It tries again after 4 minutes, three times in total. Check the worker log |
+| It takes a while before 👀 appears | More than 5 answers in progress. Allow more: `MAX_CONCURRENT_ANSWERS=10 scripts/deploy.sh` |
+| It doesn't know what you taught it | Wait about a minute: learning happens in the background. Taught in a private channel? Then only that channel knows |
+| It shares nothing between public channels | Does the worker log say `missing_scope`? Add `channels:read` and `groups:read`, then reinstall the Slack app |
 
 **Logs:**
 ```bash
-aws logs tail /aws/lambda/slack-agentcore-gateway --since 15m                       # Slack gateway
+aws logs tail /aws/lambda/slack-agentcore-gateway --since 15m                       # ingress: Slack to queue
+aws logs tail /aws/lambda/slack-agentcore-worker --since 15m                        # worker: queue to agent to Slack
 aws logs tail $(aws logs describe-log-groups --log-group-name-prefix /aws/bedrock-agentcore/runtimes/ \
   --query 'logGroups[0].logGroupName' --output text) --since 15m                    # agent
 ```
@@ -250,15 +301,15 @@ aws logs tail $(aws logs describe-log-groups --log-group-name-prefix /aws/bedroc
 | Path | What |
 |---|---|
 | `agent/` | The AI agent: Spring Boot 4 + Spring AI + [`spring-ai-agentcore`](https://github.com/spring-ai-community/spring-ai-agentcore), packaged as an arm64 container by Jib (no Docker needed) |
-| `slack-gateway/` | The Slack-facing Lambda: plain Java 21 (no Spring) so SnapStart restores fast |
+| `slack-gateway/` | The two Slack-facing Lambdas, ingress and worker: plain Java 21 (no Spring) so SnapStart restores fast |
 | `infra/base.yaml` | CloudFormation: container registry, artifacts bucket, the secret |
-| `infra/app.yaml` | CloudFormation: Memory, Runtime, IAM roles, Lambda, Function URL |
+| `infra/app.yaml` | CloudFormation: Memory, Runtime, IAM roles, queue, Lambdas, Function URL, alarms |
 | `scripts/deploy.sh` | Build + deploy everything |
 | `scripts/set-slack-secrets.sh` | Store Slack/Anthropic credentials in Secrets Manager |
 | `scripts/slack-manifest.sh` | Print the Slack manifest with your Function URL |
 | `slack/manifest.yaml` | Slack app manifest template |
 
-**Run the tests:** `mvn -pl slack-gateway test`
+**Run the tests:** `mvn test` (no AWS account needed)
 
 ---
 
